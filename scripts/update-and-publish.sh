@@ -40,9 +40,10 @@ cleanup() {
     sleep 2
     kill -9 $pid 2>/dev/null || true
   fi
-  # Playwright's Chromium normally exits with its parent Node process, but
-  # clean up defensively so a one-click script never leaves a stray window.
-  pkill -f "ms-playwright.*chromium" 2>/dev/null || true
+  # The server closes its Chrome when the job finishes, but clean up
+  # defensively so a one-click script never leaves a stray window. Match only
+  # the server's dedicated profile - never your everyday Chrome.
+  pkill -f -- "--user-data-dir=$REPO_DIR/.chrome-profile" 2>/dev/null || true
   rm -f "$server_log"
 }
 trap cleanup EXIT
@@ -70,6 +71,7 @@ echo "Triggering /admin/update-all..."
 kickoff_response="$(curl -sS -X POST -H "Authorization: Bearer $EIGHTA_ADMIN_API_TOKEN" "http://localhost:$PORT/admin/update-all")"
 echo "  $kickoff_response"
 
+echo "If a Cloudflare checkbox appears in the Chrome window, click it - the job waits for you."
 echo "Polling status every ${POLL_INTERVAL_SECONDS}s..."
 while true; do
   status_response="$(curl -sS -H "Authorization: Bearer $EIGHTA_ADMIN_API_TOKEN" "http://localhost:$PORT/admin/update-all/status")"

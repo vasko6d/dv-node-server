@@ -2,7 +2,7 @@ import express from 'express';
 import * as dotenv from 'dotenv';
 import * as fs from 'fs';
 import * as path from 'path';
-import { fetchAllAscents, sleepJitter } from './eightA-auth';
+import { closeEightABrowser, fetchAllAscents, sleepJitter } from './eightA-auth';
 import { checkAndRecordUpdate } from './update-rate-limit';
 import { processScorecard } from './scorecard-processor';
 
@@ -85,6 +85,15 @@ async function runUpdateAllJob(userIds: string[]): Promise<void> {
       currentJob!.results[userId] = `error: ${(e as Error).message}`;
     }
   }
+  // Close Chrome cleanly before reporting completion: that flushes the
+  // persistent profile's cookies to disk, so the next run reuses the login
+  // and Cloudflare clearance even if this process is then killed hard.
+  try {
+    await closeEightABrowser();
+  } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error('Failed to close the 8a.nu browser:', e);
+  }
   currentJob!.status = 'completed';
   currentJob!.finishedAt = Date.now();
 }
@@ -155,6 +164,16 @@ app.post('/update/:userId', (req: any, res: any) => {
       res.send({ status: 'ok' });
     })
     .catch((e: Error) => res.status(500).send({ error: e.message }));
+});
+
+// Close Chrome cleanly on shutdown so the persistent profile's cookies are
+// flushed to disk (see closeEightABrowser).
+(['SIGINT', 'SIGTERM'] as NodeJS.Signals[]).forEach((signal) => {
+  process.once(signal, () => {
+    closeEightABrowser()
+      .catch(() => undefined)
+      .then(() => process.exit(0));
+  });
 });
 
 // start the Express server

@@ -9,9 +9,13 @@ Python scraper that uses the proxy to pull down and de-duplicate a user's boulde
 ("ticklist") as JSON. The output JSON is later copied into a separate personal website project
 (`personal-site-vue`) to display scorecards — that publishing step is out of scope for this repo.
 
-8a.nu's API sits behind Keycloak auth. Rather than implementing the OAuth flow, this proxy expects the
-caller to supply an already-authenticated `connect.sid` session cookie value (copied from a logged-in
-browser session) on each request, and forwards it to 8a.nu.
+8a.nu's API sits behind Keycloak auth and Cloudflare bot detection (Turnstile). `src/eightA-auth.ts`
+logs in itself with a dedicated admin account (`EIGHTA_ADMIN_USER`/`EIGHTA_ADMIN_PASSWORD` in `.env`)
+by driving the real installed Google Chrome, visible, via Patchright (a Playwright fork that hides
+CDP/webdriver automation traces). Stock Playwright, bundled Chromium and plain HTTP clients all get
+stuck behind Cloudflare. It uses a persistent profile in `.chrome-profile/` (gitignored) so the login
+and Cloudflare clearance carry over between runs. If a challenge still appears, it waits for a human
+to click the checkbox. API calls are made as page navigations inside that browser.
 
 ## Commands
 
@@ -56,6 +60,8 @@ Python deps: `pip install -r src/python-scraper/requirements.txt` (just `request
 
 ## Known constraints
 
-- Proper Keycloak login from the proxy itself is not implemented (see `Next Steps.md` for exploration
-  notes on the auth flow) — the `sid` cookie must currently be obtained manually via browser and passed
-  in on every request/scrape.
+- Needs a real display and occasionally a human (Cloudflare checkbox), so it can't run on headless
+  servers/CI. Close the browser with `closeEightABrowser()` rather than killing it, so Chrome flushes the
+  profile's cookies to disk. `scripts/update-and-publish.sh` is the one-click refresh + publish flow.
+- Some of the Architecture/Commands notes above describe the older `sid`-based proxy; see `README.md`
+  for the current routes (`/:userId`, `/admin/update-all`, `/update/:userId`).

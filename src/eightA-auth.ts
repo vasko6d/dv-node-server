@@ -1,25 +1,41 @@
-import { chromium } from 'playwright';
+import { chromium } from 'patchright';
 import * as crypto from 'crypto';
+import * as path from 'path';
 
 const KEYCLOAK_REALM = 'https://vlatka.vertical-life.info/auth/realms/Vertical-Life';
 const KEYCLOAK_AUTH_URL = `${KEYCLOAK_REALM}/protocol/openid-connect/auth`;
 const REDIRECT_URI = 'https://www.8a.nu/callback';
 const CLIENT_ID = '8a-nu';
-// conservative fallback under the observed 7-day Max-Age on the session cookie
-const SESSION_LIFETIME_MS = 6 * 24 * 60 * 60 * 1000;
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let browser: any = null;
+// Dedicated Chrome profile for this server (gitignored). Kept separate from
+// your everyday Chrome profile so both can run side by side, and persisted
+// between runs so the 8a.nu login and Cloudflare clearance carry over instead
+// of starting from scratch (and re-triggering a challenge) every time.
+export const CHROME_PROFILE_DIR = path.join(__dirname, '..', '.chrome-profile');
+
+// How long to wait for a human to click a Cloudflare checkbox (or for a
+// login to finish) before giving up.
+const HUMAN_WAIT_TIMEOUT_MS = 5 * 60 * 1000;
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let context: any = null;
-let sessionExpiresAt = 0;
+// Set when an API call comes back 401/403 so the next call logs in again
+// even if the saved session cookie still looks valid locally.
+let forceRelogin = false;
 
 // The whole www.8a.nu domain (including the JSON API) sits behind Cloudflare
-// bot detection that blocks both plain HTTP clients (axios, curl) *and*
-// headless Chromium - confirmed empirically. Only a real, non-headless
-// Chromium window gets a valid cf_clearance/nu8a_session. This only works
-// where a real display is available (e.g. your own machine), not on a
-// headless server/CI box without a virtual display.
+// bot detection. Plain HTTP clients, headless Chromium and - as of late 2026 -
+// stock Playwright driving a visible bundled Chromium (stuck in a Turnstile
+// loop) are all blocked. What works: Patchright (a Playwright fork that hides
+// the CDP/webdriver automation traces) driving the real installed Google
+// Chrome, visible, with a persistent profile. If Cloudflare still shows a
+// checkbox, we pause and ask the human at the keyboard to click it once.
+// This only works on a machine with a real display, not a headless server.
+
+function log(message: string): void {
+  // eslint-disable-next-line no-console
+  console.log(`[8a-auth] ${message}`);
+}
 
 function base64url(input: Buffer): string {
   return input.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -45,53 +61,133 @@ function buildAuthUrl(): string {
   return url.toString();
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function pollForSessionCookie(ctx: any, timeoutMs: number): Promise<any> {
+async function getContext(): Promise<any> {
+  if (!context) {
+    // No custom user agent / headers on purpose: Patchright documents those
+    // as a detection signal. viewport: null uses the real window size.
+    context = await chromium.launchPersistentContext(CHROME_PROFILE_DIR, {
+      channel: 'chrome',
+      headless: false,
+      viewport: null,
+    });
+  }
+  return context;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isChallengeResponse(response: any): boolean {
+  return !!response && response.headers()['cf-mitigated'] === 'challenge';
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function isChallengePage(page: any): Promise<boolean> {
+  try {
+    const title: string = await page.title();
+    if (/just a moment/i.test(title)) {
+      return true;
+    }
+    const challengeFrame = await page.$('iframe[src*="challenges.cloudflare.com"]');
+    return !!challengeFrame;
+  } catch (e) {
+    // The page navigated mid-check (e.g. the challenge just cleared) - treat
+    // as "not a challenge" and let the caller re-check on its next poll.
+    return false;
+  }
+}
+
+// If the page is showing a Cloudflare challenge, wait (up to
+// HUMAN_WAIT_TIMEOUT_MS) for it to clear - either on its own or because the
+// human clicked the checkbox in the Chrome window.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function waitForHumanIfChallenged(page: any, response?: any): Promise<void> {
+  if (!isChallengeResponse(response) && !(await isChallengePage(page))) {
+    return;
+  }
+  log('Cloudflare challenge detected - please click the checkbox in the Chrome window.');
+  const start = Date.now();
+  while (Date.now() - start < HUMAN_WAIT_TIMEOUT_MS) {
+    // eslint-disable-next-line no-await-in-loop
+    await sleep(1000);
+    // eslint-disable-next-line no-await-in-loop
+    if (!(await isChallengePage(page))) {
+      log('Cloudflare challenge cleared.');
+      return;
+    }
+  }
+  throw new Error(`Cloudflare challenge was not solved within ${HUMAN_WAIT_TIMEOUT_MS / 1000}s`);
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function findSessionCookie(ctx: any): Promise<any> {
+  const cookies = await ctx.cookies('https://www.8a.nu');
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return cookies.find((c: any) => c.name === 'nu8a_session');
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function isCookieStillValid(cookie: any): boolean {
+  // Playwright reports expires in seconds since epoch, or -1 for a session
+  // cookie (valid for as long as this browser process lives).
+  return !!cookie && (cookie.expires === -1 || cookie.expires * 1000 > Date.now() + 60 * 1000);
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function pollForSessionCookie(ctx: any, page: any, timeoutMs: number): Promise<any> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     // eslint-disable-next-line no-await-in-loop
-    const cookies = await ctx.cookies('https://www.8a.nu');
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const found = cookies.find((c: any) => c.name === 'nu8a_session');
+    const found = await findSessionCookie(ctx);
     if (found) {
       return found;
     }
     // eslint-disable-next-line no-await-in-loop
-    await new Promise((resolve) => { setTimeout(resolve, 500); });
+    await waitForHumanIfChallenged(page);
+    // eslint-disable-next-line no-await-in-loop
+    await sleep(500);
   }
   return undefined;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function login(username: string, password: string): Promise<any> {
-  if (!browser) {
-    browser = await chromium.launch({ headless: false });
-  }
-  const ctx = await browser.newContext();
+async function login(ctx: any, username: string, password: string): Promise<void> {
+  log('Logging in to 8a.nu...');
   const page = await ctx.newPage();
+  try {
+    const response = await page.goto(buildAuthUrl());
+    await waitForHumanIfChallenged(page, response);
 
-  await page.goto(buildAuthUrl());
-  await page.fill('#username', username);
-  await page.fill('#password', password);
-  await page.click('#kc-login');
+    // A persisted Keycloak SSO cookie in the profile may redirect straight
+    // through without showing the form at all.
+    const usernameField = await page.$('#username');
+    if (usernameField) {
+      await page.fill('#username', username);
+      await page.fill('#password', password);
+      await page.click('#kc-login');
+    }
 
-  // The flow can bounce through Keycloak twice before landing (the first
-  // pass appears to prime Cloudflare's clearance on www.8a.nu, the second
-  // completes) so poll for the cookie rather than trusting a single
-  // navigation/load-state heuristic.
-  const sessionCookie = await pollForSessionCookie(ctx, 30000);
-  await page.close();
-
-  if (!sessionCookie) {
-    await ctx.close();
-    throw new Error('Login timed out without a nu8a_session cookie appearing - check credentials or whether the login page shape changed');
+    // The flow can bounce through Keycloak twice before landing (the first
+    // pass appears to prime Cloudflare's clearance on www.8a.nu, the second
+    // completes) so poll for the cookie rather than trusting a single
+    // navigation/load-state heuristic.
+    const sessionCookie = await pollForSessionCookie(ctx, page, HUMAN_WAIT_TIMEOUT_MS);
+    if (!sessionCookie) {
+      throw new Error('Login timed out without a nu8a_session cookie appearing - check credentials or whether the login page shape changed');
+    }
+    log('Logged in.');
+  } finally {
+    await page.close();
   }
-
-  return ctx;
 }
 
 async function ensureSession(): Promise<void> {
-  if (context && sessionExpiresAt > Date.now()) {
+  const ctx = await getContext();
+
+  if (!forceRelogin && isCookieStillValid(await findSessionCookie(ctx))) {
     return;
   }
 
@@ -101,11 +197,8 @@ async function ensureSession(): Promise<void> {
     throw new Error('EIGHTA_ADMIN_USER and EIGHTA_ADMIN_PASSWORD must be set in the environment');
   }
 
-  if (context) {
-    await context.close();
-  }
-  context = await login(username, password);
-  sessionExpiresAt = Date.now() + SESSION_LIFETIME_MS;
+  await login(ctx, username, password);
+  forceRelogin = false;
 }
 
 export async function fetchAscents(userId: string, pageSize: number): Promise<any> {
@@ -113,14 +206,19 @@ export async function fetchAscents(userId: string, pageSize: number): Promise<an
   const page = await context!.newPage();
   try {
     const url = `https://www.8a.nu/api/unification/ascent/v1/web/users/${userId}/ascents?category=bouldering&pageIndex=0&pageSize=${pageSize}`;
-    const response = await page.goto(url);
+    let response = await page.goto(url);
+    if (isChallengeResponse(response)) {
+      await waitForHumanIfChallenged(page, response);
+      response = await page.goto(url);
+    }
     if (!response) {
       throw new Error(`No response navigating to ${url}`);
     }
-    if (response.status() === 401 || response.status() === 403) {
-      // Session may have expired server-side even though our local expiry
-      // clock hasn't hit yet - force a fresh login on the next call.
-      sessionExpiresAt = 0;
+    const isAuthFailure = response.status() === 401 || response.status() === 403;
+    if (isAuthFailure && !isChallengeResponse(response)) {
+      // Session may have expired server-side even though the cookie still
+      // looks valid locally - force a fresh login on the next call.
+      forceRelogin = true;
     }
     if (!response.ok()) {
       throw new Error(`Ascents fetch for ${userId} failed: HTTP ${response.status()}`);
@@ -154,17 +252,16 @@ export function sleepJitter(
   maxMs: number = DEFAULT_JITTER_MAX_MS,
 ): Promise<void> {
   const delay = minMs + Math.random() * (maxMs - minMs);
-  return new Promise((resolve) => { setTimeout(resolve, delay); });
+  return sleep(delay);
 }
 
+// Closing the persistent context cleanly makes Chrome flush cookies to disk,
+// so the next run can reuse the saved login/clearance. Always prefer this to
+// killing the process.
 export async function closeEightABrowser(): Promise<void> {
   if (context) {
-    await context.close();
+    const ctx = context;
     context = null;
+    await ctx.close();
   }
-  if (browser) {
-    await browser.close();
-    browser = null;
-  }
-  sessionExpiresAt = 0;
 }

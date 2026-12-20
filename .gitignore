@@ -6,3 +6,4 @@
 .DS_Store
 .env
 user-tokens.json
+/.chrome-profile

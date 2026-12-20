@@ -10,8 +10,10 @@ user's API URL, copy the JSON by hand" workflow.
 
 ```
 npm install
-npx playwright install chromium
 ```
+
+Requires Google Chrome installed normally (`/Applications/Google Chrome.app`) - the server drives your
+real Chrome, not a bundled Chromium.
 
 Create a `.env` file (gitignored) in the project root with:
 
@@ -24,10 +26,18 @@ EIGHTA_ADMIN_API_TOKEN=<a random string you generate, used to authorize /admin/*
 Use a dedicated admin 8a.nu account, not your personal one, and leave 2FA/OTP disabled on it (the
 login automation can't complete an interactive second factor).
 
-**Important:** 8a.nu sits behind Cloudflare bot detection that blocks both plain HTTP clients and
-headless browsers - only a real, non-headless Chromium window gets through. That means this server
-only works on a machine with a real display (e.g. your own laptop), not a headless server/CI box.
-A visible Chromium window will briefly appear whenever the server needs to log in.
+**Important:** 8a.nu sits behind Cloudflare bot detection (Turnstile) that blocks plain HTTP clients,
+headless browsers and stock Playwright. The server therefore uses
+[Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) (a Playwright fork that hides the
+automation traces) to drive your real Google Chrome in a visible window, with a dedicated, persistent
+profile in `.chrome-profile/` (gitignored, separate from your everyday Chrome profile). The login and
+Cloudflare clearance are saved there between runs, so most runs skip the login entirely.
+
+If Cloudflare still shows a "verify you are human" checkbox, the server logs
+`Cloudflare challenge detected - please click the checkbox in the Chrome window` and waits up to 5
+minutes for you to click it. This means it only works on a machine with a real display and someone
+at it (e.g. your own laptop), not a headless server/CI box. To start fresh (e.g. after changing the
+admin account), stop the server and delete `.chrome-profile/`.
 
 ## Running
 
@@ -190,8 +200,8 @@ including removing stale files for slugs that no longer exist), then shuts the s
 ```
 
 Requires `.env` to be set up (see Setup above) - it reads `EIGHTA_ADMIN_API_TOKEN` from there. A
-visible Chromium window will pop up during the run (see the Cloudflare note in Setup) and disappear
-once it's done. Disabled friends (see `friends.json` above) aren't re-fetched, so their last
+visible Chrome window will pop up during the run (see the Cloudflare note in Setup) and disappear
+once it's done - if it shows a Cloudflare checkbox, click it and the run carries on. Disabled friends (see `friends.json` above) aren't re-fetched, so their last
 published file is left as-is rather than being deleted.
 
 ### `manifest.json`
